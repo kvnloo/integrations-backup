@@ -534,7 +534,7 @@ def _untouched(outside: Path) -> bool:
         ("a/b", "../../outside", ["a/b/f"]),
         # The archive's own directory entries do not make it safe.
         ("d", "{outside}", ["d/", "d/f"]),
-        # A directory member alone: tar would follow it to set its mode.
+        # A directory member alone: GNU tar replaces the link, BusyBox keeps it.
         ("d", "{outside}", ["d/"]),
         # A link to a file where the archive has a directory.
         ("f", "{outside}/keep.txt", ["f/x"]),
@@ -617,6 +617,58 @@ async def test_hydrate_refuses_a_hard_link_member(
     assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
     assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
     assert _untouched(outside)
+
+
+def _name_header(kind: str, name: str) -> bytes:
+    if kind == "longname":
+        return tarfile.TarInfo._create_gnu_long_header(
+            name, tarfile.GNUTYPE_LONGNAME, "utf-8", "strict"
+        )
+    return tarfile.TarInfo._create_pax_generic_header({"path": name}, tarfile.XHDTYPE, "utf-8")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("longname", "longname"), ("longname", "pax"), ("pax", "pax")],
+    ids=["two-longnames", "longname-then-pax", "two-pax-paths"],
+)
+async def test_hydrate_extracts_a_member_with_stacked_name_headers_as_checked(
+    session: SandboxSession, fake: FakePrized, first: str, second: str
+) -> None:
+    # Two name headers before one member: Python's tarfile takes the first
+    # (`safe`), GNU tar and BusyBox tar the last (`d/f`, through the link).
+    outside = _outside(fake, session)
+    work = _local(fake, session, "/home/prized/work")
+    (work / "d").symlink_to(outside)
+    body = b"planted\n"
+    member = tarfile.TarInfo("x")
+    member.size = len(body)
+    raw = _name_header(first, "safe") + _name_header(second, "d/f")
+    raw += member.tobuf(tarfile.USTAR_FORMAT) + body.ljust(tarfile.BLOCKSIZE, b"\0")
+    raw += b"\0" * tarfile.RECORDSIZE
+    with tarfile.open(fileobj=io.BytesIO(raw)) as read:
+        assert read.getnames() == ["safe"]  # what the check sees
+    await session.hydrate_workspace(io.BytesIO(raw))
+    assert (work / "safe").read_bytes() == body
+    assert _untouched(outside)
+    assert (work / "d").is_symlink()
+
+
+async def test_hydrate_restores_a_file_named_with_a_trailing_slash_as_a_file(
+    session: SandboxSession, fake: FakePrized
+) -> None:
+    # tar takes a regular file named `d/` for a directory; the check does not.
+    outside = _outside(fake, session)
+    work = _local(fake, session, "/home/prized/work")
+    (work / "d").symlink_to(outside)
+    info = tarfile.TarInfo("d/")
+    info.size = 8
+    raw = info.tobuf(tarfile.USTAR_FORMAT) + b"planted\n".ljust(tarfile.BLOCKSIZE, b"\0")
+    raw += b"\0" * tarfile.RECORDSIZE
+    await session.hydrate_workspace(io.BytesIO(raw))
+    assert _untouched(outside)
+    assert not (work / "d").is_symlink()
+    assert (work / "d").read_bytes() == b"planted\n"
 
 
 async def test_a_snapshot_restores_over_the_workspace_it_was_taken_from(

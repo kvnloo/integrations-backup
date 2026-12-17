@@ -24,7 +24,7 @@ import io
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import IO, TYPE_CHECKING, cast
 
 from agents.sandbox.errors import (
     InvalidManifestPathError,
@@ -78,6 +78,32 @@ def _escape(path: Path, result: ExecResult) -> InvalidManifestPathError:
         reason="absolute" if rel.startswith("/") else "escape_root",
         context={"resolved_path": result.stderr.decode("utf-8", "replace").strip()},
     )
+
+
+_TAR_ENCODING, _TAR_ERRORS = "utf-8", "surrogateescape"
+"""How a restore's member names are read and written: any bytes round-trip."""
+
+
+def _checked_member(
+    tar: tarfile.TarFile, member: tarfile.TarInfo, name: str
+) -> tuple[tarfile.TarInfo, IO[bytes] | None]:
+    """A fresh header for a checked member, with only the fields tar restores.
+
+    Nothing of the original header is carried over (its pax records least of
+    all: `tarfile` writes a record it is given over the name it is given).
+    """
+    info = tarfile.TarInfo(name)
+    info.type = member.type if member.isdir() or member.issym() else tarfile.REGTYPE
+    info.mode = member.mode
+    info.mtime = member.mtime
+    info.uid, info.gid = member.uid, member.gid
+    info.uname, info.gname = member.uname, member.gname
+    if member.issym():
+        info.linkname = member.linkname
+    if not member.isreg():
+        return info, None
+    info.size = member.size
+    return info, tar.extractfile(member)
 
 
 def _read_full(stream: io.IOBase, size: int) -> bytes:
@@ -392,13 +418,19 @@ class PrizedFilesMixin(PrizedSessionBase):
             except TypeError as exc:
                 raise WorkspaceWriteTypeError(path=root, actual_type=str(exc)) from exc
             spool.seek(0)
-            archive = cast("io.IOBase", spool)
-            dirs = self._check_archive(archive, root=root)
-            archive.seek(0)
-            await self._extract(archive, dirs, root=root)
+            with tempfile.SpooledTemporaryFile(max_size=TRANSFER_PART_BYTES) as checked:
+                dirs = self._check_archive(cast("io.IOBase", spool), checked, root=root)
+                checked.seek(0)
+                await self._extract(cast("io.IOBase", checked), dirs, root=root)
 
-    def _check_archive(self, archive: io.IOBase, *, root: Path) -> bytes:
-        """Check the archive against the SDK's tar policy.
+    def _check_archive(self, archive: io.IOBase, out: IO[bytes], *, root: Path) -> bytes:
+        """Check the archive against the SDK's tar policy, and write it to `out` as checked.
+
+        tar gets the members exactly as `tarfile` read and checked them, written
+        anew (pax format, one header per member, no trailing `/` on a file's
+        name): where tar would read the original differently (stacked long-name
+        or pax headers, which `tarfile` resolves to the first and tar to the
+        last), what was checked is what is extracted.
 
         Returns:
             Every directory a member goes into, and every directory member, as
@@ -406,16 +438,27 @@ class PrizedFilesMixin(PrizedSessionBase):
             when one of them is a link in the workspace.
         """
         try:
-            with tarfile.open(fileobj=archive, mode="r:*") as tar:
+            with tarfile.open(
+                fileobj=archive, mode="r:*", encoding=_TAR_ENCODING, errors=_TAR_ERRORS
+            ) as tar:
                 validate_tarfile(tar, allow_external_symlink_targets=True)
                 dirs: set[tuple[str, ...]] = set()
-                for member in tar:
-                    parts = PurePosixPath(member.name).parts
-                    end = len(parts) if member.isdir() else len(parts) - 1
-                    dirs.update(parts[:i] for i in range(1, end + 1))
-                # The names as tar writes them on disk: the bytes it decoded.
-                encoding, errors = tar.encoding, tar.errors or "surrogateescape"
-                return b"".join("/".join(d).encode(encoding, errors) + b"\0" for d in sorted(dirs))
+                with tarfile.open(
+                    fileobj=out,
+                    mode="w",
+                    format=tarfile.PAX_FORMAT,
+                    encoding=_TAR_ENCODING,
+                    errors=_TAR_ERRORS,
+                ) as clean:
+                    for member in tar:
+                        parts = PurePosixPath(member.name).parts
+                        end = len(parts) if member.isdir() else len(parts) - 1
+                        dirs.update(parts[:i] for i in range(1, end + 1))
+                        clean.addfile(*_checked_member(tar, member, "/".join(parts) or "."))
+            # The names as tar writes them on disk: the bytes `tarfile` decoded.
+            return b"".join(
+                "/".join(d).encode(_TAR_ENCODING, _TAR_ERRORS) + b"\0" for d in sorted(dirs)
+            )
         except UnsafeTarMemberError as exc:
             raise WorkspaceArchiveWriteError(
                 path=root,

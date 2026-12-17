@@ -187,7 +187,9 @@ ls -1
 )
 
 # The archive was checked before upload: no member under one of its own
-# links, no `..`, no absolute names, no hard links. A link already in the
+# links, no `..`, no absolute names, no hard links; and it was written anew
+# from the members as checked, so tar cannot read other names out of it than
+# the check did. A link already in the
 # workspace is another matter: tar follows a link it finds where a member has
 # a directory (`d/f` over a link `d` lands in the link's target), and only
 # GNU tar builds that open with openat2(RESOLVE_BENEATH) refuse it. Released
