@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -107,6 +108,9 @@ def _checked_member(
         raise UnsafeTarMemberError(member=member.name, reason="NUL in name")
     if member.isreg() and member.size > MAX_RESTORE_MEMBER_BYTES:
         raise UnsafeTarMemberError(member=member.name, reason="file of 8 GiB or more")
+    # A pax `mtime` is read as a float: `inf` or `nan` cannot be written back.
+    if not math.isfinite(member.mtime):
+        raise UnsafeTarMemberError(member=member.name, reason="modification time not a number")
     info = tarfile.TarInfo(name)
     info.type = member.type if member.isdir() or member.issym() else tarfile.REGTYPE
     info.mode = member.mode
@@ -489,7 +493,8 @@ class PrizedFilesMixin(PrizedSessionBase):
                 },
                 cause=exc,
             ) from exc
-        except (tarfile.TarError, OSError) as exc:
+        # ValueError, OverflowError: a value `tarfile` read but cannot write back.
+        except (tarfile.TarError, OSError, ValueError, OverflowError) as exc:
             raise WorkspaceArchiveWriteError(
                 path=root,
                 context={

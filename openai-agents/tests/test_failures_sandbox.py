@@ -658,6 +658,21 @@ async def test_hydrate_extracts_a_member_with_stacked_name_headers_as_checked(
     assert (work / "d").is_symlink()
 
 
+@pytest.mark.parametrize("mtime", ["inf", "-inf", "nan", "1e400"])
+async def test_hydrate_refuses_a_modification_time_that_is_not_a_number(
+    session: SandboxSession, fake: FakePrized, mtime: str
+) -> None:
+    # tarfile reads a pax `mtime` as a float, and cannot write these back.
+    uploads = len(fake.calls("POST", r"/files/upload$"))
+    raw = tarfile.TarInfo._create_pax_generic_header({"mtime": mtime}, tarfile.XHDTYPE, "utf-8")
+    raw += tarfile.TarInfo("x").tobuf(tarfile.USTAR_FORMAT) + b"\0" * tarfile.RECORDSIZE
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(io.BytesIO(raw))
+    assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
+    assert error.value.context.get("member") == "x"
+    assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+
+
 @pytest.mark.parametrize("record", ["path", "linkpath"])
 async def test_hydrate_refuses_a_name_holding_a_nul(
     session: SandboxSession, fake: FakePrized, record: str
