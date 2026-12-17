@@ -168,6 +168,16 @@ if [ "$pinned" != "$root" ]; then
 fi
 """
 
+# The snapshot scripts' tar runs in the session's environment, which the
+# manifest and the template set. GNU tar reads options from `TAR_OPTIONS`
+# (`--dereference` would store what links point at, `--transform` would rename
+# a checked member), and in a non-UTF-8 locale it converts a pax name to the
+# locale's charset, so a restore would write other bytes than the ones checked.
+# Both are cleared: the C locale keeps names' bytes as they are.
+TAR_ENV = r"""export LC_ALL=C
+unset TAR_OPTIONS
+"""
+
 # Hard links are stored as the files they name (`--hard-dereference`): the
 # SDK's tar policy, which the restore checks, has no hard-link members.
 PERSIST = (
@@ -177,6 +187,7 @@ root=$1 stage=$2 part=$3
 shift 3
 mkdir -p -- "$stage"
 """
+    + TAR_ENV
     + PIN_ROOT
     + r"""
 tar --no-wildcards --hard-dereference "$@" -cf - . \
@@ -206,6 +217,7 @@ set -euo pipefail
 root=$1 stage=$2
 mkdir -p -- "$root"
 """
+    + TAR_ENV
     + PIN_ROOT
     + r"""
 cat -- "$stage"/dirs-* | while IFS= read -r -d '' dir; do

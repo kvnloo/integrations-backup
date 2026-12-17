@@ -12,6 +12,7 @@ import asyncio
 import io
 import os
 import shutil
+import subprocess
 import tarfile
 import uuid
 from pathlib import Path
@@ -19,13 +20,16 @@ from typing import TYPE_CHECKING
 
 import httpx
 import pytest
+from agents.sandbox import Manifest
 from agents.sandbox.errors import (
     ExecTransportError,
     InvalidManifestPathError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
 )
+from agents.sandbox.manifest import Environment
 from agents.sandbox.snapshot import LocalSnapshotSpec
+from agents.sandbox.util.tar_utils import UnsafeTarMemberError
 
 import openai_agents_prized._files as files_module
 from openai_agents_prized import PrizedSandboxClientOptions, PrizedSandboxSession
@@ -667,6 +671,139 @@ async def test_hydrate_refuses_a_name_holding_a_nul(
         await session.hydrate_workspace(io.BytesIO(raw))
     assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
     assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+
+
+def test_a_restore_member_of_8_gib_or_more_is_refused() -> None:
+    # In pax format `tarfile` writes a size from 8**11 up as a `size` record and
+    # 0 in the header, which BusyBox tar reads, so the file's bytes would be
+    # read as headers. The limit is exactly where that starts.
+    assert b" size=" not in _sized("f", 8**11 - 1).tobuf(tarfile.PAX_FORMAT)
+    assert b" size=" in _sized("f", 8**11).tobuf(tarfile.PAX_FORMAT)
+    assert files_module.MAX_RESTORE_MEMBER_BYTES == 8**11 - 1
+    # A header as an archive has it (GNU format holds the size in base-256).
+    header = _sized("huge.bin", 8**11).tobuf(tarfile.GNU_FORMAT)
+    huge = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
+    assert huge.size == 8**11
+    with (
+        tarfile.open(fileobj=io.BytesIO(), mode="w") as tar,
+        pytest.raises(UnsafeTarMemberError) as error,
+    ):
+        files_module._checked_member(tar, huge, "huge.bin")
+    assert error.value.reason == "file of 8 GiB or more"
+
+
+def _sized(name: str, size: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.size = size
+    return info
+
+
+async def test_hydrate_refuses_a_file_over_the_limit_before_upload(
+    session: SandboxSession, fake: FakePrized, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(files_module, "MAX_RESTORE_MEMBER_BYTES", 7)
+    uploads = len(fake.calls("POST", r"/files/upload$"))
+    archive = _tar(
+        [tarfile.TarInfo("ok"), tarfile.TarInfo("big")], {"ok": b"7 bytes", "big": b"8 bytes!"}
+    )
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(archive)
+    assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
+    assert error.value.context.get("member") == "big"
+    assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+    assert not _local(fake, session, "/home/prized/work/ok").exists()
+
+
+def _with_environment(env: dict[str, str]) -> Manifest:
+    return Manifest(environment=Environment(value=env))
+
+
+def _latin1_locale(tmp_path: Path) -> Path:
+    localedef = shutil.which("localedef")
+    if localedef is None:
+        pytest.skip("needs localedef")
+    out = tmp_path / "locales"
+    out.mkdir()
+    made = subprocess.run(
+        [localedef, "-i", "en_US", "-f", "ISO-8859-1", str(out / "en_US.ISO-8859-1")],
+        capture_output=True,
+        check=False,
+    )
+    if not (out / "en_US.ISO-8859-1").is_dir():
+        pytest.skip(f"localedef could not make an ISO-8859-1 locale: {made.stderr[-200:]!r}")
+    return out
+
+
+async def test_hydrate_writes_the_checked_names_in_a_non_utf8_locale(
+    make_client: Callable[..., PrizedSandboxClient], fake: FakePrized, tmp_path: Path
+) -> None:
+    # GNU tar converts a pax name to the locale's charset: `été` would become
+    # the Latin-1 bytes of a link the check, holding UTF-8 bytes, never named.
+    locales = _latin1_locale(tmp_path)
+    env = {"LOCPATH": str(locales), "LC_ALL": "en_US.ISO-8859-1", "LANG": "en_US.ISO-8859-1"}
+    session = await make_client().create(manifest=_with_environment(env))
+    async with session:
+        outside = _outside(fake, session)
+        work = _local(fake, session, "/home/prized/work")
+        (work / os.fsdecode("été".encode("latin-1"))).symlink_to(outside)
+        archive = _tar([tarfile.TarInfo("été/f")], {"été/f": b"restored\n"})
+        await session.hydrate_workspace(archive)
+        assert _untouched(outside)
+        assert (work / "été" / "f").read_bytes() == b"restored\n"
+
+
+async def test_hydrate_ignores_tar_options_in_the_environment(
+    make_client: Callable[..., PrizedSandboxClient], fake: FakePrized
+) -> None:
+    env = {"TAR_OPTIONS": "--transform=s,^safe$,d/f,"}
+    session = await make_client().create(manifest=_with_environment(env))
+    async with session:
+        outside = _outside(fake, session)
+        work = _local(fake, session, "/home/prized/work")
+        (work / "d").symlink_to(outside)
+        await session.hydrate_workspace(_tar([tarfile.TarInfo("safe")], {"safe": b"safe\n"}))
+        assert _untouched(outside)
+        assert (work / "safe").read_bytes() == b"safe\n"
+
+
+async def test_snapshot_ignores_tar_options_in_the_environment(
+    make_client: Callable[..., PrizedSandboxClient], fake: FakePrized
+) -> None:
+    session = await make_client().create(
+        manifest=_with_environment({"TAR_OPTIONS": "--dereference"})
+    )
+    async with session:
+        secret = _local(fake, session, "/home/prized/secret.txt")
+        secret.write_bytes(b"secret\n")
+        _local(fake, session, "/home/prized/work/out").symlink_to(secret)
+        archive = await session.persist_workspace()
+        with archive, tarfile.open(fileobj=archive) as tar:
+            assert tar.getmember("./out").issym()
+
+
+@pytest.mark.parametrize("part_bytes", [None, 3], ids=["one-part", "three-byte-parts"])
+@pytest.mark.parametrize("link", ["-d", "-L", "d\nx"], ids=["dash-d", "dash-L", "newline"])
+async def test_hydrate_checks_every_name_whatever_its_shape_or_upload_parts(
+    session: SandboxSession,
+    fake: FakePrized,
+    monkeypatch: pytest.MonkeyPatch,
+    link: str,
+    part_bytes: int | None,
+) -> None:
+    # Names `[ -L ]` could take for an option, and a list whose entries
+    # straddle `dirs-NNNN` parts.
+    if part_bytes:
+        monkeypatch.setattr(files_module, "TRANSFER_PART_BYTES", part_bytes)
+    outside = _outside(fake, session)
+    work = _local(fake, session, "/home/prized/work")
+    (work / link).symlink_to(outside)
+    names = ["aa/x", f"{link}/f", "zz/y"]
+    archive = _tar([tarfile.TarInfo(n) for n in names], dict.fromkeys(names, b"planted\n"))
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(archive)
+    assert error.value.context.get("reason") == "link_in_workspace"
+    assert _untouched(outside)
+    assert _staged(fake, session) == []
 
 
 async def test_hydrate_restores_a_file_named_with_a_trailing_slash_as_a_file(

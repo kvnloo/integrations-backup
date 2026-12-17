@@ -83,6 +83,12 @@ def _escape(path: Path, result: ExecResult) -> InvalidManifestPathError:
 _TAR_ENCODING, _TAR_ERRORS = "utf-8", "surrogateescape"
 """How a restore's member names are read and written: any bytes round-trip."""
 
+MAX_RESTORE_MEMBER_BYTES = 8**11 - 1
+"""The largest file a restore takes: the most a ustar header's size field holds.
+
+Above it `tarfile` writes the size as a pax `size` record and 0 in the header;
+BusyBox tar ignores that record and would read the file's bytes as headers."""
+
 
 def _checked_member(
     tar: tarfile.TarFile, member: tarfile.TarInfo, name: str
@@ -94,10 +100,13 @@ def _checked_member(
 
     Raises:
         UnsafeTarMemberError: A name or link target holds a NUL, which a pax
-            record can carry and tar cuts the name at.
+            record can carry and tar cuts the name at; or a file is larger
+            than `MAX_RESTORE_MEMBER_BYTES`.
     """
     if "\0" in member.name or "\0" in member.linkname:
         raise UnsafeTarMemberError(member=member.name, reason="NUL in name")
+    if member.isreg() and member.size > MAX_RESTORE_MEMBER_BYTES:
+        raise UnsafeTarMemberError(member=member.name, reason="file of 8 GiB or more")
     info = tarfile.TarInfo(name)
     info.type = member.type if member.isdir() or member.issym() else tarfile.REGTYPE
     info.mode = member.mode
@@ -412,6 +421,10 @@ class PrizedFilesMixin(PrizedSessionBase):
         member may sit under a link of the archive, and the restore is refused
         when a link already in the workspace is where the archive has a
         directory, so nothing is written through one.
+
+        The archive is written anew before upload, as checked: that takes about
+        twice its size in this machine's temporary directory, and a compressed
+        archive is uploaded uncompressed.
 
         Args:
             data: The tar archive.
