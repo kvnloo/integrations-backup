@@ -12,7 +12,7 @@ No Prized account yet? Your coding agent can sign you up with your email and a 6
 Get an API key at https://prized.dev/onboarding/sandboxes?via=pydantic-ai (free credit, no card), then:
 
 ```sh
-pip install "pydantic-ai-prized @ git+https://github.com/prized-dev/integrations#subdirectory=pydantic-ai" "pydantic-ai-harness[coder,anthropic]"
+pip install "pydantic-ai-prized @ git+https://github.com/prized-dev/integrations#subdirectory=pydantic-ai" "pydantic-ai-harness[coder,skills,anthropic]"
 export PRIZED_API_KEY=dcp_... ANTHROPIC_API_KEY=...
 ```
 
