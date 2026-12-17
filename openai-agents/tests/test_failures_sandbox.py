@@ -654,6 +654,21 @@ async def test_hydrate_extracts_a_member_with_stacked_name_headers_as_checked(
     assert (work / "d").is_symlink()
 
 
+@pytest.mark.parametrize("record", ["path", "linkpath"])
+async def test_hydrate_refuses_a_name_holding_a_nul(
+    session: SandboxSession, fake: FakePrized, record: str
+) -> None:
+    # tarfile keeps a pax record's NUL; tar cuts the name there.
+    uploads = len(fake.calls("POST", r"/files/upload$"))
+    member = _link("x", "y") if record == "linkpath" else tarfile.TarInfo("x")
+    raw = tarfile.TarInfo._create_pax_generic_header({record: "d\0f"}, tarfile.XHDTYPE, "utf-8")
+    raw += member.tobuf(tarfile.USTAR_FORMAT) + b"\0" * tarfile.RECORDSIZE
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(io.BytesIO(raw))
+    assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
+    assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+
+
 async def test_hydrate_restores_a_file_named_with_a_trailing_slash_as_a_file(
     session: SandboxSession, fake: FakePrized
 ) -> None:

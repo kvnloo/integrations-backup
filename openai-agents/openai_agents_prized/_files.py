@@ -91,7 +91,13 @@ def _checked_member(
 
     Nothing of the original header is carried over (its pax records least of
     all: `tarfile` writes a record it is given over the name it is given).
+
+    Raises:
+        UnsafeTarMemberError: A name or link target holds a NUL, which a pax
+            record can carry and tar cuts the name at.
     """
+    if "\0" in member.name or "\0" in member.linkname:
+        raise UnsafeTarMemberError(member=member.name, reason="NUL in name")
     info = tarfile.TarInfo(name)
     info.type = member.type if member.isdir() or member.issym() else tarfile.REGTYPE
     info.mode = member.mode
