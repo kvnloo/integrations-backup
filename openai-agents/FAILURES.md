@@ -54,9 +54,14 @@ Four rules, held by every operation: what an operation made is undone when it fa
 | snapshot, restore | the workspace root swapped for a link, also to a sibling named like it plus a newline | refused (`workspace_root_is_a_link`); tar works in the root directory it holds | `test_snapshots_refuse_a_workspace_root_swapped_for_a_link`, `test_snapshots_refuse_a_root_linked_to_a_sibling_named_like_it_plus_a_newline` |
 | restore | a virtualenv (`python` links to the system's) | restored, and runs | `test_a_virtualenv_comes_back_in_a_new_sandbox` |
 | restore | hard links in the workspace | stored as the files they name (`--hard-dereference`), restored | `test_a_snapshot_with_hard_links_restores` |
-| restore | a member under one of the archive's links | refused before upload | `test_hydrate_refuses_a_member_under_a_link_of_its_own` |
-| restore | a link already in the workspace leading out | refused by GNU tar beneath the root; nothing written outside | `test_hydrate_never_writes_through_a_link_already_in_the_workspace` |
+| restore | a member under one of the archive's links (absolute, `..` or inside the workspace) | refused before upload | `test_hydrate_refuses_a_member_under_a_link_of_its_own`, `test_hydrate_refuses_a_member_under_a_link_the_archive_makes` |
+| restore | a hard-link member | refused before upload | `test_hydrate_refuses_a_hard_link_member` |
+| restore | a link already in the workspace where the archive has a directory (the member's parent or any directory above it, or a directory member), leading out by an absolute or `..` target, to a directory or a file | refused (`link_in_workspace`) before tar runs, whatever tar the sandbox has; nothing written outside. Released GNU tar up to 1.35 and BusyBox tar would write through it | `test_hydrate_never_writes_through_a_link_already_in_the_workspace`, `test_hydrate_refuses_a_link_in_the_workspace_where_the_archive_has_a_directory` |
+| restore | a link already in the workspace where the archive has a file or a link | the link is replaced, not written through | `test_hydrate_replaces_a_link_in_the_workspace_where_the_archive_has_a_file` |
+| restore | a snapshot restored over the workspace it was taken from (a virtualenv's links included) | restored | `test_a_snapshot_restores_over_the_workspace_it_was_taken_from` |
 
-## Known limit, a process in the sandbox racing a write
+## Known limit, a process in the sandbox racing a write or a restore
 
 The write's last check and its rename are two steps, and bash cannot rename relative to a held descriptor. So a process in the sandbox that moves the directory the write holds somewhere else, or renames another file onto the temporary name after its bytes are checked, gets those bytes published there, and the write reports success. Only a process that could already write there itself can do it: commands in a sandbox all run as `prized`.
+
+The same holds for a restore: it checks for links where the archive has a directory, then runs tar, so a process that makes such a link between the two gets tar to follow it, unless the sandbox's tar refuses on its own (GNU tar builds that extract with `openat2(RESOLVE_BENEATH)` do).

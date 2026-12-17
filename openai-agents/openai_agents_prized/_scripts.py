@@ -25,6 +25,9 @@ EXIT_ROOT_MOVED = 47
 EXIT_STAGE_CHANGED = 48
 """The write script's code for staged parts whose bytes are not the ones uploaded."""
 
+EXIT_LINK_IN_WORKSPACE = 49
+"""The restore script's code for a link in the workspace where the archive has a directory."""
+
 EXIT_ESCAPE = 111
 """The resolver's code for a path outside the workspace and every grant."""
 
@@ -183,11 +186,18 @@ ls -1
 """.strip()
 )
 
-# GNU tar (1.35 in Prized's templates) extracts beneath -C with
-# openat2(RESOLVE_BENEATH), so a link already in the workspace cannot carry a
-# member out of it, and it creates the archive's own links last. The archive
-# was checked before upload: no member under one of its links, no `..`, no
-# absolute names, no hard links.
+# The archive was checked before upload: no member under one of its own
+# links, no `..`, no absolute names, no hard links. A link already in the
+# workspace is another matter: tar follows a link it finds where a member has
+# a directory (`d/f` over a link `d` lands in the link's target), and only
+# GNU tar builds that open with openat2(RESOLVE_BENEATH) refuse it. Released
+# GNU tar up to 1.35 does not (upstream added it after 1.35, and some
+# distributions backport it), nor does BusyBox tar. So the restore refuses
+# first, whatever the tar: `$stage/dirs-*` holds, NUL-terminated, every
+# directory a member goes into and every directory member, and none of them
+# may be a link here. A member whose own name is a link here (a file or a
+# link) is fine: tar replaces the link, it does not write through it.
+# (A process in the sandbox can still race the check: FAILURES.md.)
 HYDRATE = (
     r"""
 set -euo pipefail
@@ -196,6 +206,12 @@ mkdir -p -- "$root"
 """
     + PIN_ROOT
     + r"""
+cat -- "$stage"/dirs-* | while IFS= read -r -d '' dir; do
+  if [ -L "$dir" ]; then
+    printf 'a link in the workspace is where the archive has a directory: %s\n' "$dir" >&2
+    exit 49
+  fi
+done
 cat -- "$stage"/part-* | tar -C . -xf -
 """.strip()
 )

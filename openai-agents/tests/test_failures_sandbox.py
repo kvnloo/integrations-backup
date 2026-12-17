@@ -492,10 +492,146 @@ async def test_hydrate_never_writes_through_a_link_already_in_the_workspace(
     _local(fake, session, "/home/prized/work/d").symlink_to(outside)
     # Only `d/f`, no `d/` entry: the archive alone looks harmless.
     archive = _tar([tarfile.TarInfo("d/f")], {"d/f": b"f"})
-    with pytest.raises(WorkspaceArchiveWriteError):
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
         await session.hydrate_workspace(archive)
+    # Refused by the restore's own check, not by whatever tar this machine has.
+    assert error.value.context.get("reason") == "link_in_workspace"
     assert list(outside.iterdir()) == []
     assert _staged(fake, session) == []
+
+
+def _dir(name: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o700
+    return info
+
+
+def _outside(fake: FakePrized, session: SandboxSession) -> Path:
+    outside = _local(fake, session, "/home/prized/outside")
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep\n")
+    outside.chmod(0o755)
+    return outside
+
+
+def _untouched(outside: Path) -> bool:
+    return (
+        sorted(p.name for p in outside.iterdir()) == ["keep.txt"]
+        and (outside / "keep.txt").read_bytes() == b"keep\n"
+        and outside.stat().st_mode & 0o777 == 0o755
+    )
+
+
+@pytest.mark.parametrize(
+    ("link", "target", "members"),
+    [
+        # A link to a directory, absolute or relative through `..`.
+        ("d", "{outside}", ["d/f"]),
+        ("d", "../outside", ["d/f"]),
+        # A link further up: `a` is a real directory, `a/b` the link.
+        ("a/b", "{outside}", ["a/b/c/f"]),
+        ("a/b", "../../outside", ["a/b/f"]),
+        # The archive's own directory entries do not make it safe.
+        ("d", "{outside}", ["d/", "d/f"]),
+        # A directory member alone: tar would follow it to set its mode.
+        ("d", "{outside}", ["d/"]),
+        # A link to a file where the archive has a directory.
+        ("f", "{outside}/keep.txt", ["f/x"]),
+        # A directory name ending in a newline still names the link.
+        ("d\n", "{outside}", ["d\n/f"]),
+    ],
+    ids=[
+        "absolute-link-to-a-directory",
+        "relative-dotdot-link",
+        "link-in-a-parent-directory",
+        "relative-dotdot-link-in-a-parent-directory",
+        "with-the-archive-directory-entry",
+        "directory-member-alone",
+        "link-to-a-file",
+        "name-ending-in-a-newline",
+    ],
+)
+async def test_hydrate_refuses_a_link_in_the_workspace_where_the_archive_has_a_directory(
+    session: SandboxSession, fake: FakePrized, link: str, target: str, members: list[str]
+) -> None:
+    outside = _outside(fake, session)
+    work = _local(fake, session, "/home/prized/work")
+    (work / link).parent.mkdir(parents=True, exist_ok=True)
+    (work / link).symlink_to(target.format(outside=outside))
+    infos = [_dir(m) if m.endswith("/") else tarfile.TarInfo(m) for m in members]
+    archive = _tar(infos, {m: b"planted\n" for m in members if not m.endswith("/")})
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(archive)
+    assert error.value.context.get("reason") == "link_in_workspace"
+    assert _untouched(outside)
+    assert (work / link).is_symlink()
+    assert _staged(fake, session) == []
+
+
+async def test_hydrate_replaces_a_link_in_the_workspace_where_the_archive_has_a_file(
+    session: SandboxSession, fake: FakePrized
+) -> None:
+    outside = _outside(fake, session)
+    work = _local(fake, session, "/home/prized/work")
+    (work / "f").symlink_to(outside / "keep.txt")
+    (work / "l").symlink_to(outside)
+    archive = _tar([tarfile.TarInfo("f"), _link("l", "f")], {"f": b"restored\n"})
+    await session.hydrate_workspace(archive)
+    assert _untouched(outside)
+    assert not (work / "f").is_symlink()
+    assert (work / "f").read_bytes() == b"restored\n"
+    assert (work / "l").readlink() == Path("f")
+
+
+@pytest.mark.parametrize("target", ["{outside}", "../outside", "sub"])
+async def test_hydrate_refuses_a_member_under_a_link_the_archive_makes(
+    session: SandboxSession, fake: FakePrized, target: str
+) -> None:
+    outside = _outside(fake, session)
+    uploads = len(fake.calls("POST", r"/files/upload$"))
+    archive = _tar(
+        [_dir("sub/"), _link("d", target.format(outside=outside)), tarfile.TarInfo("d/f")],
+        {"d/f": b"planted\n"},
+    )
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(archive)
+    assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
+    assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+    assert _untouched(outside)
+
+
+@pytest.mark.parametrize("target", ["a.txt", "d/keep.txt"])
+async def test_hydrate_refuses_a_hard_link_member(
+    session: SandboxSession, fake: FakePrized, target: str
+) -> None:
+    outside = _outside(fake, session)
+    _local(fake, session, "/home/prized/work/d").symlink_to(outside)
+    uploads = len(fake.calls("POST", r"/files/upload$"))
+    hard = tarfile.TarInfo("h")
+    hard.type = tarfile.LNKTYPE
+    hard.linkname = target
+    archive = _tar([tarfile.TarInfo("a.txt"), hard], {"a.txt": b"a\n"})
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.hydrate_workspace(archive)
+    assert error.value.context.get("reason") == "unsafe_or_invalid_tar"
+    assert len(fake.calls("POST", r"/files/upload$")) == uploads  # refused before upload
+    assert _untouched(outside)
+
+
+async def test_a_snapshot_restores_over_the_workspace_it_was_taken_from(
+    session: SandboxSession,
+) -> None:
+    # The workspace's own links (a virtualenv's) are where the archive has
+    # links too, never where it has a directory: the restore goes through.
+    made = await session.exec("python3 -m venv --without-pip venv && printf a > a.txt")
+    assert made.ok(), made.stderr
+    archive = await session.persist_workspace()
+    with archive:
+        payload = archive.read()
+    await session.hydrate_workspace(io.BytesIO(payload))
+    ran = await session.exec("venv/bin/python -c 'print(6 * 7)' && cat a.txt")
+    assert ran.stdout == b"42\na", ran.stderr
 
 
 async def test_snapshots_refuse_a_workspace_root_swapped_for_a_link(

@@ -12,8 +12,9 @@ Every path is judged in the sandbox, on what is actually opened:
   holds it, checks it, and renames a new file over the target, so a link
   swapped in after the SDK's check cannot carry the bytes elsewhere.
 - A snapshot is a tar of the workspace that stores links as links; its
-  restore is checked member by member before upload, and extracted beneath
-  the root by GNU tar.
+  restore is checked member by member before upload, and refused in the
+  sandbox when a link already in the workspace is where the archive has a
+  directory, whatever tar the sandbox has.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from openai_agents_prized._core import (
 from openai_agents_prized._options import PRIZED_HOME
 from openai_agents_prized._scripts import (
     EXIT_ESCAPE,
+    EXIT_LINK_IN_WORKSPACE,
     EXIT_MOVED,
     EXIT_NOT_FILE,
     EXIT_NOT_FOUND,
@@ -221,13 +223,13 @@ class PrizedFilesMixin(PrizedSessionBase):
             lambda: self._client.upload(self._toolbox, path, content, wake=False), wake=True
         )
 
-    async def _upload_parts(self, stage: str, stream: io.IOBase) -> None:
-        """Upload `stream` as `stage/part-NNNN` files of at most one transfer each."""
+    async def _upload_parts(self, stage: str, stream: io.IOBase, *, name: str = "part") -> None:
+        """Upload `stream` as `stage/<name>-NNNN` files of at most one transfer each."""
         index = 0
         while True:
             chunk = _read_full(stream, TRANSFER_PART_BYTES)
             if chunk or index == 0:
-                await self._upload(f"{stage}/part-{index:04d}", chunk)
+                await self._upload(f"{stage}/{name}-{index:04d}", chunk)
                 index += 1
             if len(chunk) < TRANSFER_PART_BYTES:
                 return
@@ -375,8 +377,9 @@ class PrizedFilesMixin(PrizedSessionBase):
 
         Links are restored as links, wherever they point (a virtualenv's
         `python` points at the system's), as the SDK's tar policy allows: no
-        member may sit under a link of the archive, so nothing is written
-        through one.
+        member may sit under a link of the archive, and the restore is refused
+        when a link already in the workspace is where the archive has a
+        directory, so nothing is written through one.
 
         Args:
             data: The tar archive.
@@ -390,14 +393,29 @@ class PrizedFilesMixin(PrizedSessionBase):
                 raise WorkspaceWriteTypeError(path=root, actual_type=str(exc)) from exc
             spool.seek(0)
             archive = cast("io.IOBase", spool)
-            self._check_archive(archive, root=root)
+            dirs = self._check_archive(archive, root=root)
             archive.seek(0)
-            await self._extract(archive, root=root)
+            await self._extract(archive, dirs, root=root)
 
-    def _check_archive(self, archive: io.IOBase, *, root: Path) -> None:
+    def _check_archive(self, archive: io.IOBase, *, root: Path) -> bytes:
+        """Check the archive against the SDK's tar policy.
+
+        Returns:
+            Every directory a member goes into, and every directory member, as
+            workspace-relative names, each ending in a NUL: the restore refuses
+            when one of them is a link in the workspace.
+        """
         try:
             with tarfile.open(fileobj=archive, mode="r:*") as tar:
                 validate_tarfile(tar, allow_external_symlink_targets=True)
+                dirs: set[tuple[str, ...]] = set()
+                for member in tar:
+                    parts = PurePosixPath(member.name).parts
+                    end = len(parts) if member.isdir() else len(parts) - 1
+                    dirs.update(parts[:i] for i in range(1, end + 1))
+                # The names as tar writes them on disk: the bytes it decoded.
+                encoding, errors = tar.encoding, tar.errors or "surrogateescape"
+                return b"".join("/".join(d).encode(encoding, errors) + b"\0" for d in sorted(dirs))
         except UnsafeTarMemberError as exc:
             raise WorkspaceArchiveWriteError(
                 path=root,
@@ -420,10 +438,11 @@ class PrizedFilesMixin(PrizedSessionBase):
                 cause=exc,
             ) from exc
 
-    async def _extract(self, archive: io.IOBase, *, root: Path) -> None:
+    async def _extract(self, archive: io.IOBase, dirs: bytes, *, root: Path) -> None:
         stage = self._stage_path("hydrate")
         try:
             try:
+                await self._upload_parts(stage, io.BytesIO(dirs), name="dirs")
                 await self._upload_parts(stage, archive)
             except PrizedAPIError as exc:
                 raise WorkspaceArchiveWriteError(
@@ -443,12 +462,15 @@ class PrizedFilesMixin(PrizedSessionBase):
                     path=root, context={"backend": "prized"}, cause=exc
                 ) from exc
             if not result.ok():
-                moved = result.exit_code == EXIT_ROOT_MOVED
+                reason = {
+                    EXIT_ROOT_MOVED: "workspace_root_is_a_link",
+                    EXIT_LINK_IN_WORKSPACE: "link_in_workspace",
+                }.get(result.exit_code, "tar_extract_failed")
                 raise WorkspaceArchiveWriteError(
                     path=root,
                     context={
                         "backend": "prized",
-                        "reason": "workspace_root_is_a_link" if moved else "tar_extract_failed",
+                        "reason": reason,
                         "exit_code": result.exit_code,
                         "stderr": result.stderr.decode("utf-8", "replace"),
                     },
